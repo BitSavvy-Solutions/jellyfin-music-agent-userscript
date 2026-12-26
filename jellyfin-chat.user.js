@@ -2,7 +2,9 @@
 // @name         Jellyfin Chat
 // @namespace    local
 // @version      1.17
+// @match        *://*/web/*
 // @match        *://*/*/web/*
+// @match        *://*/*/web/index.html*
 // @grant        none
 // @run-at       document-idle
 // ==/UserScript==
