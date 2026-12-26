@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jellyfin Chat
 // @namespace    local
-// @version      1.17
+// @version      1.20
 // @match        *://*/web/*
 // @match        *://*/*/web/*
 // @match        *://*/*/web/index.html*
@@ -20,14 +20,20 @@
   const MODE_KEY = 'jf_chat_mode';   // 'music' | 'all'
   const DEVICE_KEY = 'jf_target_device';  // selected DeviceId, '' = auto
   const ALARM_KEY = 'jf_alarm';   // { at: epochMs, label: string }
-  const FACTS_KEY = 'jf_item_facts_v1';      // itemId -> {ts, facts:[{text,source}]}
+  const FACTS_KEY = 'jf_item_facts_v1';      // itemId -> {ts, facts:[...]}
   const FACTS_TTL = 7 * 24 * 3600 * 1000;     // re-search after a week
   const FACTS_AUTO_KEY = 'jf_facts_auto';     // '1' enables auto web lookup per
                                               // track change (bills ~1 search
                                               // each); default OFF
   const FACTS_MARK = '💡 Saved facts (Jellyfin Chat):';
-  // trailing "(source: …)" suffix used to persist a fact's citation
-  const SRC_RE = /\s*\(source:\s*([^)]+)\)\s*$/;
+  const FACTS_END  = '💡 End of facts';
+  const LOCK_MARK  = '⏳ Looking up facts';
+  const MAX_FACTS  = 20;             // per item; oldest unstarred dropped first
+  const LOCK_WAIT  = 90 * 1000;      // wait this long for another computer
+  const LOCK_STALE = 10 * 60 * 1000; // ignore abandoned locks older than this
+  const HIDE_SYNCPLAY = true;        // our icons take SyncPlay's place
+  // trailing "(source: …)" suffix; greedy so URLs containing ")" survive
+  const SRC_RE = /\s*\(source:\s*(.+)\)\s*$/i;
 
   const getMode = () => localStorage.getItem(MODE_KEY) || 'music';
 
@@ -62,14 +68,14 @@ match if the name looks like one, otherwise music.`;
   occurrence) or minutes_from_now for naps/timers, plus a short label.
   cancel:true clears it. The alarm only fires while this Jellyfin tab stays
   open — always tell the user that when setting one.
-- Facts: get_facts (item_id optional = currently playing) returns facts already
-  saved in the Jellyfin database first — those cost nothing. It only searches
-  the web when missing/stale or refresh:true (one search per cold lookup).
-  Every fact carries a "source": a URL, a publication name, or "LLM" when it
-  was inferred from model knowledge rather than a web page. When asked where a
-  fact comes from, report that source. save_fact accepts an optional
-  source_url — pass the fact's source through so the citation is preserved.
-  save_fact is a WRITE, confirm once, respect "cancelled": true.
+- Facts: get_facts (item_id optional = currently playing) returns facts stored
+  on the item in Jellyfin at no cost. It searches the web only when there are
+  none, or with refresh:true. Results are saved to the item automatically, so
+  never call save_fact for them. "approved" means the user starred the fact.
+  Every fact has a "source": a URL, a publication name, or "LLM" when inferred
+  from model knowledge. Report that source when asked.
+  save_fact is only for a fact the user dictates or explicitly asks to keep. It
+  is a WRITE: call it once, respect "cancelled": true.
 - For mood/vibe requests (relaxing, workout, focus, sad, party, romantic, sleepy):
   1. Use the Library knowledge below: pick 1-2 genres that fit the mood AND
      exist in the library. Use EXACT genre names from the list.
@@ -347,26 +353,86 @@ ${profileText}` : ''}`;
     } catch {}
   }
 
-  // Saved facts live inside the item's Overview under a managed section, so
-  // they are visible in Jellyfin itself and survive without this script.
-  // Citations are stored as a trailing "(source: …)" suffix on each bullet
-  // and parsed back out on read.
-  function parseSavedFacts(overview) {
-    const ov = overview || '';
+  // Facts live in a delimited section of the item's Overview. Text before and
+  // after that section belongs to someone else and is always preserved.
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const factKey = t => String(t).toLowerCase().replace(/\s+/g, ' ').trim();
+
+  function cleanSource(src) {
+    let s = String(src || '').replace(/\s+/g, ' ').trim();
+    const md = s.match(/\]\((https?:\/\/.+)\)$/i);     // [title](url)
+    if (md) s = md[1];
+    if (/^LLM$/i.test(s)) return '';
+    if (/^[\w-]+(\.[\w-]+)+\/\S*$/.test(s)) s = 'https://' + s;
+    if (/^https?:\/\//i.test(s))
+      s = s.replace(/\(/g, '%28').replace(/\)/g, '%29');
+    return s;
+  }
+
+  function parseFacts(overview) {
+    const ov = String(overview || '').replace(/\r\n/g, '\n');
     const idx = ov.indexOf(FACTS_MARK);
-    if (idx < 0) return { before: ov.trim(), facts: [] };
-    const before = ov.slice(0, idx).trim();
-    const facts = ov.slice(idx + FACTS_MARK.length)
-      .split('\n').map(l => l.trim())
-      .filter(l => /^[-•]\s+/.test(l))
-      .map(l => {
-        let text = l.replace(/^[-•]\s+/, '');
-        let source = '';
-        const m = text.match(SRC_RE);
-        if (m) { source = m[1].trim(); text = text.replace(SRC_RE, '').trim(); }
-        return { text, source };
-      });
-    return { before, facts };
+    if (idx < 0) return { before: ov, after: '', facts: [], lock: '' };
+    const before = ov.slice(0, idx).trimEnd();
+    let body = ov.slice(idx + FACTS_MARK.length), tail = '';
+    const end = body.indexOf(FACTS_END);
+    if (end >= 0) {
+      tail = body.slice(end + FACTS_END.length).trim();
+      body = body.slice(0, end);
+    }
+    const facts = [], other = [];
+    let lock = '';
+    for (const raw of body.split('\n')) {
+      const l = raw.trim();
+      // Old sections have no end marker: the first foreign line ends them.
+      if (end < 0 && other.length) { other.push(raw); continue; }
+      if (l.startsWith(LOCK_MARK)) {
+        lock = (l.match(/\[([^\]]+)\]/) || [])[1] || '';
+        continue;
+      }
+      const m = l.match(/^(⭐|[-•])\s+(.+)$/u);
+      if (m) {
+        const src = m[2].match(SRC_RE);
+        facts.push({ text: m[2].replace(SRC_RE, '').trim(),
+                     source: src ? cleanSource(src[1]) : '',
+                     approved: m[1] === '⭐' });
+      } else if (l || other.length) other.push(raw);
+    }
+    const after = [other.join('\n').trim(), tail].filter(Boolean).join('\n\n');
+    return { before, after, facts, lock };
+  }
+
+  function composeOverview({ before, after, facts, lock }) {
+    const parts = [];
+    if (before) parts.push(before);
+    if (facts.length || lock) {
+      parts.push([
+        FACTS_MARK,
+        ...(lock ? [`${LOCK_MARK} [${lock}]`] : []),
+        ...facts.map(f => `${f.approved ? '⭐' : '•'} ${f.text}` +
+          (f.source ? ` (source: ${f.source})` : '')),
+        FACTS_END,
+      ].join('\n'));
+    }
+    if (after) parts.push(after);
+    return parts.join('\n\n');
+  }
+
+  function mergeFacts(old, found) {
+    const out = [...old];
+    const seen = new Set(out.map(f => factKey(f.text)));
+    for (const f of found) {
+      const text = String(f.text || '').replace(/\s+/g, ' ').trim();
+      if (!text || seen.has(factKey(text))) continue;
+      seen.add(factKey(text));
+      out.push({ text, source: cleanSource(f.source), approved: !!f.approved });
+    }
+    while (out.length > MAX_FACTS) {
+      const i = out.findIndex(f => !f.approved);
+      if (i < 0) break;
+      out.splice(i, 1);
+    }
+    return out;
   }
 
   async function fetchItemWithOverview(id) {
@@ -375,19 +441,31 @@ ${profileText}` : ''}`;
     return (await JF.api(`/Items?Ids=${id}&Fields=Overview`)).Items?.[0] || null;
   }
 
-  async function writeSavedFacts(itemId, facts) {
-    const it = await fetchItemWithOverview(itemId);
-    if (!it) throw new Error('item not found');
-    const { before } = parseSavedFacts(it.Overview);
-    const norm = facts.map(f => typeof f === 'string'
-      ? { text: f, source: '' }
-      : { text: f.text, source: f.source && f.source !== 'LLM' ? f.source : '' });
-    it.Overview = norm.length
-      ? (before ? before + '\n\n' : '') + FACTS_MARK + '\n' +
-        norm.map(f => '• ' + f.text + (f.source ? ` (source: ${f.source})` : ''))
-            .join('\n')
-      : before;
-    await JF.api(`/Items/${itemId}`, { method: 'POST', body: JSON.stringify(it) });
+  async function readFacts(itemId) {
+    return parseFacts((await fetchItemWithOverview(itemId))?.Overview);
+  }
+
+  // Always re-reads the item just before writing, so changes made by another
+  // computer are merged. Writes from this tab run one at a time.
+  let writeChain = Promise.resolve();
+  function updateFacts(itemId, mutate) {
+    const p = writeChain.then(async () => {
+      // Without a user id we only get a partial item; posting it loses data.
+      if (!myUserId()) throw new Error('not signed in');
+      const it = await fetchItemWithOverview(itemId);
+      if (!it) throw new Error('item not found');
+      const sec = parseFacts(it.Overview);
+      mutate(sec);
+      const next = composeOverview(sec);
+      if (next !== (it.Overview || '')) {
+        it.Overview = next;
+        await JF.api(`/Items/${itemId}`,
+          { method: 'POST', body: JSON.stringify(it) });
+      }
+      return sec.facts;
+    });
+    writeChain = p.catch(() => {});
+    return p;
   }
 
   function parseFactsJson(text) {
@@ -408,7 +486,7 @@ ${profileText}` : ''}`;
   // Cost guardrails: engine pinned, ONE search max (max_uses), results within
   // the engine's included allowance. Worst case ~$0.007 search + a few
   // thousand result tokens per lookup.
-  async function webFacts(item) {
+  async function webFacts(item, known = []) {
     const kind = { Audio: 'song', MusicAlbum: 'album', Movie: 'movie',
                    Episode: 'episode', Series: 'series' }[item.type] || 'track';
     const who = [item.artist, item.album && 'album "' + item.album + '"', item.year]
@@ -417,6 +495,9 @@ ${profileText}` : ''}`;
       `Find up to 5 short, interesting and ideally RECENT facts (news, chart ` +
       `history, awards, recording trivia, samples/covers, notable performances) ` +
       `about the ${kind} "${item.name}"${who ? ' (' + who + ')' : ''}. ` +
+      (known.length
+        ? `Do not repeat these known facts: ${known.map(f => f.text).join(' | ')}. `
+        : '') +
       `Each fact: one sentence, max 140 characters, self-contained. ` +
       `"source" is the URL of the page the fact came from, or a publication ` +
       `name if no URL, or exactly "LLM" if the fact comes from your own ` +
@@ -424,6 +505,7 @@ ${profileText}` : ''}`;
       `Return ONLY minified JSON: {"facts":[{"text":"...","source":"..."}]}`;
     const r = await fetch(BASE + '/chat/completions', {
       method: 'POST',
+      signal: AbortSignal.timeout(60000),
       headers: { 'Content-Type': 'application/json',
                  'Authorization': 'Bearer ' + API_KEY,
                  'HTTP-Referer': 'https://media.extravg.com',
@@ -448,25 +530,109 @@ ${profileText}` : ''}`;
     return facts;
   }
 
-  // Cache-first. force=true bypasses the cache (the "more facts" button).
-  async function ensureFacts(item, force) {
-    const store = readFactsStore();
-    const cached = store[item.id];
-    if (!force && cached && Date.now() - cached.ts < FACTS_TTL)
-      return cached.facts;
+  const TAB_ID = Math.random().toString(36).slice(2, 10);
+  const factJobs = new Map();      // itemId -> running lookup in this tab
+  let warnedSave = false;
+
+  function ensureFacts(item, force) {
+    const running = factJobs.get(item.id);
+    if (running) return running;
+    const job = lookupFacts(item, force).finally(() => factJobs.delete(item.id));
+    factJobs.set(item.id, job);
+    return job;
+  }
+
+  // Saves to the item. localStorage is only a fallback if that write fails.
+  async function storeFacts(itemId, known, found) {
     try {
-      status('Searching the web for facts…');
-      const facts = await webFacts(item);
-      if (facts.length) {
-        store[item.id] = { ts: Date.now(), facts };
-        writeFactsStore(store);
-        return facts;
-      }
-      return cached?.facts || [];
+      const facts = await updateFacts(itemId, sec => {
+        sec.facts = mergeFacts(sec.facts, found);
+        if (sec.lock.startsWith(TAB_ID)) sec.lock = '';
+      });
+      const store = readFactsStore();
+      if (found.length) delete store[itemId];
+      else store[itemId] = { ts: Date.now(), facts: [] };   // nothing found
+      writeFactsStore(store);
+      return facts;
     } catch (e) {
-      if (!cached) say('⚠ facts lookup failed', String(e), true);
-      return cached?.facts || [];
-    } finally { status(''); }
+      const store = readFactsStore();
+      const local = mergeFacts(store[itemId]?.facts || [], found);
+      store[itemId] = { ts: Date.now(), facts: local };
+      writeFactsStore(store);
+      if (!warnedSave) {
+        warnedSave = true;
+        say('⚠ facts kept in this browser only',
+          'Could not write to Jellyfin (admin account needed?): ' + e, true);
+      }
+      return mergeFacts(known, local);
+    }
+  }
+
+  // 'mine' = we should search; 'done' = another computer just finished.
+  async function claimLookup(itemId) {
+    await sleep(Math.random() * 400);
+    let seen = '', since = 0, waited = false, tries = 0;
+    for (;;) {
+      const { lock } = await readFacts(itemId);
+      if (!lock && waited) return 'done';
+      const age = Math.abs(Date.now() - Number(lock.split(':')[1] || 0));
+      if (lock && age < LOCK_STALE) {
+        if (lock !== seen) { seen = lock; since = Date.now(); }
+        if (Date.now() - since < LOCK_WAIT) {
+          waited = true;
+          status('Another computer is finding facts…');
+          await sleep(3000);
+          continue;
+        }
+      }
+      if (++tries > 3) throw new Error('could not lock item');
+      const mine = `${TAB_ID}:${Date.now()}`;
+      await updateFacts(itemId, sec => {
+        if (sec.lock === lock) sec.lock = mine;
+      });
+      await sleep(1500);             // let a competing write land, then check
+      if ((await readFacts(itemId)).lock === mine) return 'mine';
+    }
+  }
+
+  // Returns { facts, fresh } — fresh:true means the web was searched during
+  // this run; fresh:false means everything came from storage (the Jellyfin
+  // item or this browser), i.e. from cache.
+  async function lookupFacts(item, force) {
+    let known = [], held = false;
+    try {
+      known = (await readFacts(item.id)).facts;
+      const cached = readFactsStore()[item.id];
+      // Move results stranded in this browser onto the item.
+      if (cached?.facts?.length)
+        known = await storeFacts(item.id, known, cached.facts);
+      if (!force && known.length) return { facts: known, fresh: false };
+      if (!force && cached && !cached.facts?.length &&
+          Date.now() - cached.ts < FACTS_TTL) return { facts: [], fresh: false };
+
+      status('Searching the web for facts…');
+      let claim;
+      try { claim = await claimLookup(item.id); }
+      catch { claim = 'unshared'; }  // cannot write: search without a lock
+      held = claim === 'mine';
+      if (claim !== 'unshared') known = (await readFacts(item.id)).facts;
+      if (claim === 'done') return { facts: known, fresh: false };
+      if (held && !force && known.length) return { facts: known, fresh: false };
+
+      status('Searching the web for facts…');
+      const found = await webFacts(item, known);
+      // Saved even if the user has already skipped to another track.
+      known = await storeFacts(item.id, known, found);
+      return { facts: known, fresh: true };
+    } catch (e) {
+      say('⚠ facts lookup failed', String(e), true);
+      return { facts: known, fresh: false };
+    } finally {
+      if (held) await updateFacts(item.id, sec => {
+        if (sec.lock.startsWith(TAB_ID)) sec.lock = '';
+      }).catch(() => {});
+      status('');
+    }
   }
 
   // ---------- Tools (OpenAI format) ----------
@@ -536,7 +702,7 @@ ${profileText}` : ''}`;
       parameters: { type: 'object', properties: {} } } },
     { type: 'function', function: {
       name: 'get_facts',
-      description: 'Interesting/recent facts about a track, album, movie or episode by item_id (defaults to the currently playing item). Facts saved in the Jellyfin database are returned first at no cost; the web is searched only when missing/stale or refresh:true (one search per cold lookup). Each fact includes its "source": a URL, a publication name, or "LLM" for model-inferred facts.',
+      description: 'Facts about a track, album, movie or episode by item_id (defaults to the currently playing item). Stored facts are free; the web is searched only when there are none or with refresh:true. New facts are saved to the item automatically. Each has a "source" (URL, publication name or "LLM") and "approved" (starred by the user).',
       parameters: { type: 'object',
         properties: { item_id: { type: 'string' },
                       refresh: { type: 'boolean',
@@ -770,14 +936,11 @@ ${profileText}` : ''}`;
                    type: it.Type };
         }
         if (!item) return { error: 'nothing playing — pass item_id' };
-        const saved = parseSavedFacts(
-          (await fetchItemWithOverview(item.id))?.Overview).facts;
-        const web = await ensureFacts(item, !!args.refresh);
-        return { item: item.name,
-          saved_in_jellyfin: saved.map(s =>
-            ({ text: s.text, ...(s.source ? { source: s.source } : {}) })),
-          from_web: web.map(f => ({ text: f.text, source: f.source || 'LLM' }))
-            .filter(t => !saved.some(s => s.text.toLowerCase() === t.text.toLowerCase())) };
+        const res = await ensureFacts(item, !!args.refresh);
+        if (npItem?.id === item.id) npFactsFresh = res.fresh;
+        setFacts(item.id, res.facts);
+        return { item: item.name, facts: res.facts.slice(-10).map(f => ({
+          text: f.text, source: f.source || 'LLM', approved: !!f.approved })) };
       }
       case 'save_fact': {
         let text = String(args.text || '').trim();
@@ -792,11 +955,13 @@ ${profileText}` : ''}`;
         const ok = await confirmWrite(`Save fact to "${it.Name}"`,
           showSrc ? [text, `Source: ${showSrc}`] : [text]);
         if (!ok) return { cancelled: true };
-        const { facts } = parseSavedFacts(it.Overview);
-        if (facts.some(f => f.text.toLowerCase() === text.toLowerCase()))
-          return { already_saved: true };
-        facts.push({ text, source: showSrc });
-        await writeSavedFacts(args.item_id, facts);
+        const facts = await updateFacts(args.item_id, sec => {
+          const hit = sec.facts.find(f => factKey(f.text) === factKey(text));
+          if (hit) hit.approved = true;
+          else sec.facts = mergeFacts(sec.facts,
+            [{ text, source: showSrc, approved: true }]);
+        });
+        setFacts(args.item_id, facts);
         return { ok: true, item: it.Name, total_saved: facts.length,
                  source_saved: showSrc || null };
       }
@@ -1121,82 +1286,115 @@ ${profileText}` : ''}`;
   // ---------- Chat UI ----------
   const style = document.createElement('style');
   style.textContent = `
-    #jf-chat-panel .jf-p { margin: 0 0 8px; }
-    #jf-chat-panel .jf-h { font-weight: 700; font-size: 1.05em; margin: 10px 0 4px; }
-    #jf-chat-panel ul, #jf-chat-panel ol { margin: 4px 0 8px; padding-left: 20px; }
+    #jf-chat-panel .jf-p { margin: 0 0 10px; }
+    #jf-chat-panel .jf-h { font-weight: 700; font-size: 1.1em; margin: 12px 0 6px; }
+    #jf-chat-panel ul, #jf-chat-panel ol { margin: 6px 0 10px; padding-left: 26px; }
     #jf-chat-panel ul { list-style: disc; }
     #jf-chat-panel ol { list-style: decimal; }
-    #jf-chat-panel li { margin: 2px 0; }
-    #jf-chat-panel code { background: #333; border-radius: 4px; padding: 1px 5px;
-      font-family: monospace; font-size: 12px; }
-    #jf-chat-panel pre { background: #111; border-radius: 6px; padding: 8px;
-      margin: 6px 0; overflow-x: auto; }
+    #jf-chat-panel li { margin: 3px 0; }
+    #jf-chat-panel code { background: #333; border-radius: 5px; padding: 2px 7px;
+      font-family: monospace; font-size: 18px; }
+    #jf-chat-panel pre { background: #111; border-radius: 8px; padding: 10px;
+      margin: 8px 0; overflow-x: auto; }
     #jf-chat-panel pre code { background: none; padding: 0; }
     #jf-chat-panel a { color: #00a4dc; }
-    #jf-chat-panel .jf-quote { border-left: 3px solid #00a4dc; padding-left: 8px;
-      color: #bbb; margin: 4px 0 8px; }
-    #jf-chat-panel .jf-table { border-collapse: collapse; margin: 6px 0 8px;
-      font-size: 12px; width: 100%; }
+    #jf-chat-panel .jf-quote { border-left: 3px solid #00a4dc; padding-left: 10px;
+      color: #bbb; margin: 6px 0 10px; }
+    #jf-chat-panel .jf-table { border-collapse: collapse; margin: 8px 0 10px;
+      font-size: 16px; width: 100%; display: block; overflow-x: auto; }
     #jf-chat-panel .jf-table th, #jf-chat-panel .jf-table td {
-      border: 1px solid #444; padding: 3px 6px; text-align: left; }
+      border: 1px solid #444; padding: 4px 8px; text-align: left; }
     #jf-chat-panel .jf-table th { background: #2a2a2c; }
-    #jf-chat-panel .jf-tabrow { display: flex; gap: 6px; padding: 8px 10px 0;
-      background: #1c1c1e; }
-    #jf-chat-panel .jf-tabrow button { flex: 1; border: 1px solid #444;
-      background: #2a2a2c; color: #aaa; border-radius: 8px 8px 0 0;
-      border-bottom: none; padding: 7px 0; cursor: pointer; font: 12px sans-serif;
-      display: flex; align-items: center; justify-content: center; gap: 6px; }
-    #jf-chat-panel .jf-tabrow button.jf-on { background: #00a4dc;
-      border-color: #00a4dc; color: #fff; font-weight: 700; }
-    #jf-chat-panel .jf-badge { background: #c9a227; color: #141414;
-      border-radius: 9px; padding: 0 6px; font-size: 10px; font-weight: 700;
-      line-height: 16px; }
-    #jf-chat-panel .jf-moderow { display: flex; gap: 6px; padding: 6px 10px;
+    #jf-chat-panel .jf-moderow { display: flex; gap: 6px; padding: 8px 10px;
       background: #1c1c1e; border-top: 1px solid #333; align-items: center; }
     #jf-chat-panel .jf-moderow button { border: 1px solid #444; background: #2a2a2c;
-      color: #aaa; border-radius: 12px; padding: 3px 12px; cursor: pointer;
-      font: 12px sans-serif; flex: none; }
+      color: #aaa; border-radius: 14px; padding: 4px 12px; cursor: pointer;
+      font: 14px sans-serif; flex: none; }
     #jf-chat-panel .jf-moderow button.jf-on { background: #00a4dc;
       border-color: #00a4dc; color: #fff; font-weight: 700; }
     #jf-chat-panel select { background: #2a2a2c; color: #eee;
-      border: 1px solid #444; border-radius: 12px; padding: 3px 8px;
-      font: 12px sans-serif; min-width: 0; }
-    #jf-chat-panel .jf-src { flex: none; font-size: 10px; border: 1px solid #444;
-      border-radius: 8px; padding: 1px 6px; max-width: 110px; overflow: hidden;
-      text-overflow: ellipsis; white-space: nowrap; text-decoration: none; }
+      border: 1px solid #444; border-radius: 14px; padding: 4px 8px;
+      font: 14px sans-serif; min-width: 0; }
+    #jf-chat-panel .jf-src { display: inline-block; font-size: 13px;
+      border: 1px solid #444; border-radius: 9px; padding: 2px 9px;
+      max-width: 100%; overflow: hidden; text-overflow: ellipsis;
+      white-space: nowrap; text-decoration: none; vertical-align: top; }
     #jf-chat-panel a.jf-src { color: #00a4dc; cursor: pointer; }
     #jf-chat-panel span.jf-src { color: #999; }
     #jf-chat-panel span.jf-src.jf-llm { color: #777; font-style: italic; }`;
   document.head.appendChild(style);
 
-  const css = `position:fixed;z-index:999999;font:14px/1.4 sans-serif;`;
-  const btn = Object.assign(document.createElement('div'), { textContent: '🎵' });
-  btn.title = 'Drag to move · Click to chat';
-  btn.style.cssText = css + `bottom:20px;right:20px;width:52px;height:52px;
-    border-radius:50%;background:#00a4dc;color:#fff;display:flex;cursor:grab;
-    align-items:center;justify-content:center;font-size:24px;
-    box-shadow:0 2px 10px rgba(0,0,0,.5);touch-action:none;user-select:none;`;
+  const css = `position:fixed;z-index:999999;font:21px/1.45 sans-serif;`;
+
+  const hdrStyle = document.createElement('style');
+  hdrStyle.textContent = `
+    ${HIDE_SYNCPLAY ? '.headerSyncButton { display: none !important; }' : ''}
+    #jf-chat-hdr { display: inline-flex; align-items: center; }
+    #jf-chat-hdr.jf-float { position: fixed; top: 64px; right: 12px;
+      z-index: 999997; background: #1c1c1e; border-radius: 24px; }
+    #jf-chat-hdr button { position: relative; border: 0; background: none;
+      color: inherit; padding: 10px; margin: 0; cursor: pointer; line-height: 0; }
+    #jf-chat-hdr.jf-float button { color: #eee; }
+    #jf-chat-hdr svg { width: 24px; height: 24px; fill: currentColor; }
+    #jf-chat-hdr .jf-facts svg { opacity: .5; }
+    #jf-chat-hdr .jf-facts.jf-has svg { opacity: 1; fill: #f2c94c; }
+    #jf-chat-hdr .jf-facts.jf-has.jf-cached svg { fill: #6cc070; }
+    #jf-chat-hdr .jf-facts.jf-busy svg { animation: jf-pulse 1s infinite alternate; }
+    @keyframes jf-pulse { from { opacity: .3; } to { opacity: 1; } }
+    #jf-chat-hdr .jf-count { position: absolute; top: 2px; right: 0;
+      background: #00a4dc; color: #fff; border-radius: 8px; padding: 0 4px;
+      font: 700 10px/15px sans-serif; }
+    #jf-fact-bubble { position: fixed; z-index: 999999; display: none; gap: 6px;
+      align-items: flex-start; box-sizing: border-box; padding: 10px;
+      background: #2a2a2c; color: #eee; border: 1px solid #555;
+      border-radius: 10px; font: 18px/1.4 sans-serif;
+      box-shadow: 0 4px 16px rgba(0,0,0,.6); }
+    #jf-fact-bubble div { flex: 1; min-width: 0; cursor: pointer;
+      overflow-wrap: anywhere; }
+    #jf-fact-bubble button { border: 0; background: none; color: #f2c94c;
+      cursor: pointer; padding: 0 3px; font-size: 18px; }`;
+  document.head.appendChild(hdrStyle);
+
+  const mkIcon = (path, title) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.title = title;
+    b.setAttribute('aria-label', title);
+    b.innerHTML = `<svg viewBox="0 0 24 24"><path d="${path}"/></svg>`;
+    const count = document.createElement('span');
+    count.className = 'jf-count';
+    count.style.display = 'none';
+    b.appendChild(count);
+    return { b, count };
+  };
+  const { b: factsBtn, count: factsCount } = mkIcon(
+    'M9 21c0 .55.45 1 1 1h4c.55 0 1-.45 1-1v-1H9v1zm3-19C8.14 2 5 5.14 5 9c0 ' +
+    '2.38 1.19 4.47 3 5.74V17c0 .55.45 1 1 1h6c.55 0 1-.45 1-1v-2.26c1.81-1.27 ' +
+    '3-3.36 3-5.74 0-3.86-3.14-7-7-7z', 'Facts');
+  factsBtn.className = 'jf-facts';
+  const { b: chatBtn, count: chatCount } = mkIcon(
+    'M20 2H4c-1.1 0-1.99.9-1.99 2L2 22l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2z' +
+    'M6 9h12v2H6V9zm8 5H6v-2h8v2zm4-6H6V6h12v2z', 'Chat');
+  const hdr = document.createElement('div');
+  hdr.id = 'jf-chat-hdr';
+  hdr.append(factsBtn, chatBtn);
+
+  const bubble = document.createElement('div');
+  bubble.id = 'jf-fact-bubble';
+  const bubbleText = document.createElement('div');
+  const bubbleStar = document.createElement('button');
+  const bubbleClose = document.createElement('button');
+  bubbleClose.textContent = '✕';
+  bubbleClose.title = 'Hide until the next track';
+  bubble.append(bubbleText, bubbleStar, bubbleClose);
 
   const panel = document.createElement('div');
   panel.id = 'jf-chat-panel';
-  panel.style.cssText = css + `bottom:80px;right:20px;width:360px;height:480px;
+  panel.style.cssText = css + `bottom:80px;right:20px;width:430px;height:560px;
     background:#1c1c1e;color:#eee;border-radius:12px;display:none;
     flex-direction:column;box-shadow:0 4px 24px rgba(0,0,0,.6);overflow:hidden`;
 
-  // --- Tab bar ---
-  const tabRow = document.createElement('div');
-  tabRow.className = 'jf-tabrow';
-  const chatTabBtn = document.createElement('button');
-  chatTabBtn.textContent = '💬 Chat';
-  const factsTabBtn = document.createElement('button');
-  factsTabBtn.appendChild(document.createTextNode('💡 Facts'));
-  const factsBadge = document.createElement('span');
-  factsBadge.className = 'jf-badge';
-  factsBadge.style.display = 'none';
-  factsTabBtn.appendChild(factsBadge);
-  tabRow.append(chatTabBtn, factsTabBtn);
-
-  // --- Views (one visible at a time) ---
+  // --- Views (one visible at a time; the header icons switch them) ---
   const views = document.createElement('div');
   views.style.cssText = 'flex:1;min-height:0;display:flex;';
   const chatView = document.createElement('div');
@@ -1210,7 +1408,7 @@ ${profileText}` : ''}`;
   views.append(chatView, factsView);
 
   const statusEl = document.createElement('div');
-  statusEl.style.cssText = `padding:2px 12px;font-size:11px;color:#888;height:16px;flex:none`;
+  statusEl.style.cssText = `padding:2px 12px;font-size:13px;color:#888;height:20px;flex:none`;
   const input = document.createElement('input');
   input.placeholder = 'Ask about your music…';
   input.style.cssText = `border:0;border-top:1px solid #333;padding:10px;
@@ -1221,7 +1419,7 @@ ${profileText}` : ''}`;
     const d = document.createElement('div');
     d.style.marginBottom = '8px';
     if (dim) {
-      d.style.cssText = 'font-size:11px;color:#888;margin:2px 0;overflow-wrap:anywhere';
+      d.style.cssText = 'font-size:13px;color:#888;margin:2px 0;overflow-wrap:anywhere';
       d.appendChild(document.createTextNode(who + ' ' + text));
     } else {
       const label = document.createElement('b');
@@ -1235,26 +1433,20 @@ ${profileText}` : ''}`;
     log.appendChild(d); log.scrollTop = log.scrollHeight;
   };
 
-  // ---------- Tabs ----------
+  // ---------- View switching (driven by the header icons) ----------
   let activeTab = 'chat';
   const panelOpen = () => panel.style.display !== 'none';
-
-  function updateBadge(n) {
-    if (n > 0) { factsBadge.textContent = n; factsBadge.style.display = ''; }
-    else factsBadge.style.display = 'none';
-  }
 
   function switchTab(t) {
     activeTab = t;
     chatView.style.display = t === 'chat' ? 'flex' : 'none';
     factsView.style.display = t === 'facts' ? 'block' : 'none';
     input.style.display = t === 'chat' ? 'block' : 'none';
-    chatTabBtn.classList.toggle('jf-on', t === 'chat');
-    factsTabBtn.classList.toggle('jf-on', t === 'facts');
     if (t === 'facts') renderNowCard();
+    renderBubble();
   }
-  chatTabBtn.onclick = () => switchTab('chat');
-  factsTabBtn.onclick = () => switchTab('facts');
+  chatBtn.onclick = () => togglePanel('chat', chatBtn);
+  factsBtn.onclick = () => togglePanel('facts', factsBtn);
 
   // ---------- Write confirmation (playlists, genre edits, fact saves) ----------
   function confirmWrite(title, lines) {
@@ -1265,7 +1457,7 @@ ${profileText}` : ''}`;
       switchTab('chat');                    // confirmations always show in chat
       const wrap = document.createElement('div');
       wrap.style.cssText = 'margin:8px 0;padding:10px;border:1px solid #c9a227;' +
-        'border-radius:8px;background:#2b2610;font-size:13px;';
+        'border-radius:8px;background:#2b2610;font-size:16px;';
       const t = document.createElement('div');
       t.style.cssText = 'font-weight:700;color:#e8c84a;margin-bottom:6px;';
       t.textContent = '⚠ Confirm: ' + title;
@@ -1314,7 +1506,7 @@ ${profileText}` : ''}`;
   controlRow.className = 'jf-moderow';
   const devLabel = document.createElement('span');
   devLabel.textContent = 'Device:';
-  devLabel.style.cssText = 'font-size:12px;color:#888;flex:none;';
+  devLabel.style.cssText = 'font-size:13px;color:#888;flex:none;';
   const deviceSel = document.createElement('select');
   deviceSel.style.cssText = 'flex:1 1 auto;max-width:170px;';
   const musicBtn = document.createElement('button');
@@ -1389,7 +1581,7 @@ ${profileText}` : ''}`;
     wrap.style.cssText = 'padding:4px 0;';
     const msg = document.createElement('div');
     msg.textContent = 'Enter your OpenRouter API key. It is stored only on this device.';
-    msg.style.cssText = 'margin-bottom:8px;font-size:13px;color:#ccc;';
+    msg.style.cssText = 'margin-bottom:8px;font-size:16px;color:#ccc;';
     const inp = document.createElement('input');
     inp.type = 'password';
     inp.placeholder = 'sk-or-v1-…';
@@ -1411,10 +1603,31 @@ ${profileText}` : ''}`;
     log.appendChild(wrap);
   }
 
-  // ---------- Now-playing watcher + fact ticker ----------
+  // ---------- Now-playing watcher + facts UI ----------
   let npItem = null;            // { id, name, artist, album, year, type }
-  let tickerFacts = [], tickerI = 0;
-  let npRenderBusy = false;
+  let npFacts = [];             // [{ text, source, approved }]
+  let npFactsFresh = false;     // true = last batch came fresh from the web;
+                                // false = served from cache (item/browser)
+  let tickerI = 0, bubbleOff = false;
+  const factsOpen = () => panelOpen() && activeTab === 'facts';
+  const autoFacts = () => localStorage.getItem(FACTS_AUTO_KEY) === '1';
+
+  function refreshFactsUI() {
+    renderBtn();
+    if (factsOpen()) renderNowCard();
+  }
+  function setFacts(itemId, facts) {
+    if (npItem?.id !== itemId) return;   // skipped; already saved on the item
+    npFacts = facts;
+    refreshFactsUI();
+  }
+  async function findFacts(item, force = false) {
+    const job = ensureFacts(item, force);
+    refreshFactsUI();                    // show the searching state
+    const { facts, fresh } = await job;
+    if (npItem?.id === item.id) npFactsFresh = fresh;
+    setFacts(item.id, facts);
+  }
 
   async function pollNowPlaying() {
     try {
@@ -1429,7 +1642,14 @@ ${profileText}` : ''}`;
         if (s) n = s.NowPlayingItem;
       }
       const id = n?.Id || null;
-      if (id === (npItem?.id || null)) return;
+      if (id === (npItem?.id || null)) {
+        // Pick up facts another computer saved in the meantime.
+        if (id && !npFacts.length && !factJobs.has(id)) {
+          const { facts } = await readFacts(id);
+          if (facts.length) { npFactsFresh = false; setFacts(id, facts); }
+        }
+        return;
+      }
       npItem = n ? { id, name: n.Name,
                      artist: (n.Artists || []).join(', ') || n.AlbumArtist || '',
                      album: n.Album || n.SeriesName || '',
@@ -1439,98 +1659,86 @@ ${profileText}` : ''}`;
   }
 
   async function onNowPlayingChange() {
-    tickerFacts = []; tickerI = 0;
-    updateBadge(0);
-    renderBtn();
+    npFacts = []; tickerI = 0; bubbleOff = false;
+    refreshFactsUI();
     if (!npItem) return;
-    const id = npItem.id;
-    // Free sources first: facts saved in Jellyfin, then the local cache.
+    const item = npItem;
+    let facts = [];
+    try { facts = (await readFacts(item.id)).facts; } catch {}
+    if (npItem?.id !== item.id) return;
+    if (facts.length) { npFactsFresh = false; setFacts(item.id, facts); }
+    // Older browser-only results get moved onto the item for free.
+    const stranded = readFactsStore()[item.id]?.facts?.length;
+    if (stranded || (!facts.length && autoFacts())) await findFacts(item);
+  }
+
+  async function editFact(itemId, fact, change) {
     try {
-      const saved = parseSavedFacts(
-        (await fetchItemWithOverview(id))?.Overview).facts;
-      if (npItem?.id === id && saved.length) {
-        tickerFacts = saved.map(f => ({ text: f.text }));
-        updateBadge(saved.length);
-        renderBtn();
-      }
-    } catch {}
-    if (npItem?.id === id && !tickerFacts.length) {
-      const cached = readFactsStore()[id];
-      if (cached && Date.now() - cached.ts < FACTS_TTL) {
-        tickerFacts = cached.facts.map(f => ({ text: f.text }));
-        updateBadge(tickerFacts.length);
-        renderBtn();
-      }
-    }
-    if (panelOpen() && activeTab === 'facts') { renderNowCard(); return; }
-    // Web lookup bills per search (~$0.007) — only when explicitly enabled.
-    if (localStorage.getItem(FACTS_AUTO_KEY) !== '1') return;
-    const facts = await ensureFacts(npItem, false);
-    if (!npItem || npItem.id !== id || !facts.length) return;
-    tickerFacts = facts.map(f => ({ text: f.text }));
-    renderBtn();
-    updateBadge(facts.length);
-    if (panelOpen() && activeTab === 'facts') renderNowCard();
-  }
-
-  function setBtnPill(on) {
-    if (on) {
-      btn.style.width = 'auto'; btn.style.padding = '0 14px';
-      btn.style.borderRadius = '26px'; btn.style.maxWidth = '300px';
-      btn.style.display = 'block'; btn.style.lineHeight = '50px';
-      btn.style.textAlign = 'left';
-      btn.style.whiteSpace = 'nowrap'; btn.style.overflow = 'hidden';
-      btn.style.textOverflow = 'ellipsis'; btn.style.fontSize = '12px';
-      btn.style.fontWeight = '600';
-    } else {
-      btn.style.width = '52px'; btn.style.padding = '0';
-      btn.style.borderRadius = '50%'; btn.style.maxWidth = 'none';
-      btn.style.display = 'flex'; btn.style.lineHeight = '';
-      btn.style.textAlign = '';
-      btn.style.whiteSpace = ''; btn.style.overflow = '';
-      btn.style.textOverflow = ''; btn.style.fontSize = '24px';
-      btn.style.fontWeight = '';
+      const facts = await updateFacts(itemId, sec => {
+        const key = factKey(fact.text);
+        if (change.remove) {
+          sec.facts = sec.facts.filter(f => factKey(f.text) !== key);
+          return;
+        }
+        const hit = sec.facts.find(f => factKey(f.text) === key);
+        if (hit) hit.approved = change.approved;
+        else sec.facts = mergeFacts(sec.facts,
+          [{ ...fact, approved: change.approved }]);
+      });
+      setFacts(itemId, facts);
+    } catch (e) {
+      status('⚠ Could not save to Jellyfin');
+      say('⚠ fact not saved', String(e), true);
     }
   }
 
-  // Button face priority: alarm time > fact ticker > get-facts pill > 🎵
   function renderBtn() {
     let a = null;
     try { a = JSON.parse(localStorage.getItem(ALARM_KEY) || 'null'); } catch {}
-    if (a && a.at > Date.now()) {
-      setBtnPill(false);
-      btn.dataset.face = 'alarm';
-      const d = new Date(a.at);
-      btn.textContent = d.getHours() + ':' + String(d.getMinutes()).padStart(2, '0');
-      btn.style.fontSize = '15px';
-      btn.style.fontWeight = '700';
-      btn.title = `⏰ ${a.label} — ${d.toLocaleTimeString()} · Click to chat`;
-      return;
-    }
-    if (npItem && tickerFacts.length) {
-      setBtnPill(true);
-      btn.dataset.face = 'facts';
-      const f = tickerFacts[tickerI % tickerFacts.length];
-      btn.textContent = '💡 ' + f.text;
-      btn.title = f.text + '\nClick to open the Facts tab';
-      return;
-    }
-    if (npItem) {
-      setBtnPill(true);
-      btn.dataset.face = 'facts';
-      btn.textContent = '💡 Get facts';
-      btn.title = 'No facts yet — click to look some up (opens the Facts tab)';
-      return;
-    }
-    setBtnPill(false);
-    btn.dataset.face = 'music';
-    btn.textContent = '🎵';
-    btn.title = 'Drag to move · Click to chat';
+    const alarm = a && a.at > Date.now() ? new Date(a.at) : null;
+    chatCount.style.display = alarm ? '' : 'none';
+    chatCount.textContent = alarm
+      ? alarm.getHours() + ':' + String(alarm.getMinutes()).padStart(2, '0') : '';
+    chatBtn.title = alarm ? `Chat · ⏰ ${a.label}` : 'Chat';
+
+    const busy = !!npItem && factJobs.has(npItem.id);
+    factsBtn.classList.toggle('jf-has', npFacts.length > 0);
+    factsBtn.classList.toggle('jf-cached', npFacts.length > 0 && !npFactsFresh);
+    factsBtn.classList.toggle('jf-busy', busy);
+    factsCount.style.display = npFacts.length ? '' : 'none';
+    factsCount.textContent = npFacts.length || '';
+    factsBtn.title = busy ? 'Finding facts…'
+      : npFacts.length
+        ? `${npFacts.length} fact(s) · ${npFactsFresh ? 'fresh from the web' : 'from cache'}`
+        : npItem ? 'Get facts' : 'Facts (nothing playing)';
+    renderBubble();
   }
 
-  // ---------- Facts tab content ----------
-  // Source chip: 🔗 + hostname for URLs, publication name otherwise,
-  // "LLM" when the fact has no web source.
+  function renderBubble() {
+    const r = factsBtn.getBoundingClientRect();
+    const video = document.querySelector('.videoPlayerContainer') ||
+      fb.queue[fb.i]?.video;
+    const show = npFacts.length && !bubbleOff && !panelOpen() && r.width && !video;
+    bubble.style.display = show ? 'flex' : 'none';
+    if (!show) return;
+    const f = npFacts[tickerI % npFacts.length];
+    bubbleText.textContent = '💡 ' + f.text;
+    bubbleStar.textContent = f.approved ? '★' : '☆';
+    bubbleStar.title = f.approved ? 'Unapprove' : 'Approve';
+    const w = Math.min(340, window.innerWidth - 16);
+    bubble.style.width = w + 'px';
+    bubble.style.left = Math.max(8, Math.min(r.left + r.width / 2 - w / 2,
+      window.innerWidth - w - 8)) + 'px';
+    bubble.style.top = Math.max(8, r.bottom + 8) + 'px';
+  }
+  bubbleText.onclick = () => togglePanel('facts', factsBtn);
+  bubbleClose.onclick = () => { bubbleOff = true; renderBubble(); };
+  bubbleStar.onclick = () => {
+    const f = npFacts[tickerI % npFacts.length];
+    if (npItem && f) editFact(npItem.id, f, { approved: !f.approved });
+  };
+
+  // Source chip: hostname for URLs, publication name otherwise, or "LLM".
   function mkSourceChip(source) {
     if (source && /^https?:\/\//i.test(source)) {
       let host = source;
@@ -1548,145 +1756,91 @@ ${profileText}` : ''}`;
     const llm = !source || source === 'LLM';
     s.className = 'jf-src' + (llm ? ' jf-llm' : '');
     s.textContent = llm ? 'LLM' : source;
-    s.title = llm
-      ? 'LLM-inferred fact — no web source'
-      : 'Source: ' + source;
+    s.title = llm ? 'LLM-inferred fact — no web source' : 'Source: ' + source;
     return s;
   }
 
-  async function renderNowCard() {
-    updateBadge(0);
-    if (!npItem) {
-      factsView.textContent = '';
+  function renderNowCard() {
+    factsView.textContent = '';
+    const note = text => {
       const e = document.createElement('div');
-      e.style.cssText = 'font-size:12px;color:#888;padding:8px 0;';
-      e.textContent = 'Nothing playing right now. Start something and its ' +
-        'facts will show up here.';
+      e.style.cssText = 'font-size:14px;color:#888;padding:8px 0;';
+      e.textContent = text;
       factsView.appendChild(e);
+    };
+    if (!npItem) {
+      note('Nothing playing right now. Start something and its facts will show up here.');
       return;
     }
-    if (npRenderBusy) return;
-    npRenderBusy = true;
-    try {
-      const item = npItem;
-      factsView.textContent = '';
+    const item = npItem, busy = factJobs.has(item.id);
 
-      const head = document.createElement('div');
-      head.style.cssText = 'display:flex;justify-content:space-between;gap:8px;align-items:flex-start;';
-      const box = document.createElement('div');
-      box.style.cssText = 'min-width:0;';
-      const tt = document.createElement('div');
-      tt.style.cssText = 'font-weight:700;font-size:13px;overflow-wrap:anywhere;';
-      tt.textContent = '▶ ' + item.name;
-      const sub = document.createElement('div');
-      sub.style.cssText = 'font-size:11px;color:#999;margin-top:1px;overflow-wrap:anywhere;';
-      sub.textContent = [item.artist, item.album, item.year].filter(Boolean).join(' · ') || (item.type || '');
-      box.append(tt, sub);
-      const auto = localStorage.getItem(FACTS_AUTO_KEY) === '1';
-      const autoBtn = document.createElement('button');
-      autoBtn.textContent = auto ? 'Auto ✓' : 'Auto ✗';
-      autoBtn.title = 'Auto-lookup on every track change — bills ~1 web search ' +
-        '(~$0.007) per new track. Off = web only on demand.';
-      autoBtn.style.cssText = 'flex:none;border:1px solid #444;background:#2a2a2c;' +
-        'color:#aaa;border-radius:10px;padding:2px 8px;cursor:pointer;font-size:11px;';
-      autoBtn.onclick = async () => {
-        localStorage.setItem(FACTS_AUTO_KEY, auto ? '0' : '1');
-        if (auto) { tickerFacts = []; updateBadge(0); renderBtn(); }
-        await onNowPlayingChange();
-      };
-      head.append(box, autoBtn);
-      factsView.appendChild(head);
+    const head = document.createElement('div');
+    head.style.cssText = 'display:flex;justify-content:space-between;gap:8px;align-items:flex-start;';
+    const box = document.createElement('div');
+    box.style.cssText = 'min-width:0;';
+    const tt = document.createElement('div');
+    tt.style.cssText = 'font-weight:700;font-size:18px;overflow-wrap:anywhere;';
+    tt.textContent = '▶ ' + item.name;
+    const sub = document.createElement('div');
+    sub.style.cssText = 'font-size:14px;color:#999;margin-top:2px;overflow-wrap:anywhere;';
+    sub.textContent = [item.artist, item.album, item.year]
+      .filter(Boolean).join(' · ') || item.type || '';
+    box.append(tt, sub);
+    const autoBtn = document.createElement('button');
+    autoBtn.textContent = autoFacts() ? 'Auto ✓' : 'Auto ✗';
+    autoBtn.title = 'Automatically look up tracks that have no facts yet ' +
+      '(~$0.007 per new track).';
+    autoBtn.style.cssText = 'flex:none;border:1px solid #444;background:#2a2a2c;' +
+      'color:#aaa;border-radius:10px;padding:2px 8px;cursor:pointer;font-size:13px;';
+    autoBtn.onclick = () => {
+      localStorage.setItem(FACTS_AUTO_KEY, autoFacts() ? '0' : '1');
+      if (autoFacts() && !npFacts.length) findFacts(item);
+      else renderNowCard();
+    };
+    head.append(box, autoBtn);
+    factsView.appendChild(head);
 
-      // 1) facts already saved in the Jellyfin database (free, offline)
-      let saved = [];
-      try {
-        const it = await fetchItemWithOverview(item.id);
-        if (npItem?.id !== item.id) return;
-        saved = parseSavedFacts(it?.Overview).facts;
-      } catch {}
-      // 2) cached / web facts (web only fires here because YOU opened the tab)
-      const facts = await ensureFacts(item, false);
-      if (npItem?.id !== item.id) return;
-      const savedL = new Set(saved.map(s => s.text.toLowerCase()));
-      const webShown = facts
-        .filter(f => !savedL.has(f.text.toLowerCase())).slice(0, 6);
+    const mkBtn = (label, title, color, onclick) => {
+      const b = document.createElement('button');
+      b.textContent = label;
+      b.title = title;
+      b.style.cssText = 'flex:none;background:none;border:0;cursor:pointer;' +
+        `font-size:18px;line-height:1;padding:1px 2px;color:${color};`;
+      b.onclick = () => { b.disabled = true; onclick(); };
+      return b;
+    };
+    // Text on top, source chip on its own line below — the fact text gets
+    // the full row width instead of competing with the URL for space.
+    npFacts.forEach(f => {
+      const row = document.createElement('div');
+      row.style.cssText = 'display:flex;gap:8px;align-items:flex-start;margin:10px 0;';
+      const col = document.createElement('div');
+      col.style.cssText = 'flex:1;min-width:0;';
+      const tx = document.createElement('div');
+      tx.style.cssText = 'font-size:18px;line-height:1.35;overflow-wrap:anywhere;';
+      tx.textContent = f.text;
+      const srcLine = document.createElement('div');
+      srcLine.style.cssText = 'margin-top:3px;';
+      srcLine.appendChild(mkSourceChip(f.source));
+      col.append(tx, srcLine);
+      row.append(
+        mkBtn(f.approved ? '★' : '☆', f.approved ? 'Unapprove' : 'Approve',
+          '#f2c94c', () => editFact(item.id, f, { approved: !f.approved })),
+        col,
+        mkBtn('✕', 'Delete this fact', '#c88',
+          () => editFact(item.id, f, { remove: true })));
+      factsView.appendChild(row);
+    });
+    if (!npFacts.length) note(busy ? 'Finding facts…' : 'No facts yet.');
 
-      const list = document.createElement('div');
-      list.style.cssText = 'margin-top:6px;';
-      const mkRow = (text, source, isSaved) => {
-        const row = document.createElement('div');
-        row.style.cssText = 'display:flex;gap:6px;align-items:flex-start;margin:4px 0;font-size:12px;';
-        const tx = document.createElement('div');
-        tx.style.cssText = 'flex:1;overflow-wrap:anywhere;';
-        tx.textContent = (isSaved ? '✓ ' : '💡 ') + text;
-        row.appendChild(tx);
-        row.appendChild(mkSourceChip(source));
-        const b = document.createElement('button');
-        b.style.cssText = 'flex:none;background:none;border:1px solid;border-radius:4px;cursor:pointer;';
-        if (isSaved) {
-          b.textContent = '✕';
-          b.title = 'Remove from Jellyfin';
-          b.style.borderColor = '#555'; b.style.color = '#c88';
-          b.onclick = async () => {
-            try {
-              const cur = parseSavedFacts(
-                (await fetchItemWithOverview(item.id))?.Overview).facts;
-              await writeSavedFacts(item.id,
-                cur.filter(f => f.text.toLowerCase() !== text.toLowerCase()));
-              status('✓ Removed from Jellyfin');
-              setTimeout(() => status(''), 2500);
-              renderNowCard();
-            } catch (e) { say('Error', String(e)); }
-          };
-        } else {
-          b.textContent = '💾';
-          b.title = 'Save to Jellyfin — stored on the item itself, with its source';
-          b.style.borderColor = '#00a4dc'; b.style.color = '#00a4dc';
-          b.onclick = async () => {
-            try {
-              const cur = parseSavedFacts(
-                (await fetchItemWithOverview(item.id))?.Overview).facts;
-              if (!cur.some(f => f.text.toLowerCase() === text.toLowerCase())) {
-                cur.push({ text,
-                  source: source && source !== 'LLM' ? source : '' });
-                await writeSavedFacts(item.id, cur);
-              }
-              status('✓ Saved to Jellyfin');
-              setTimeout(() => status(''), 2500);
-              renderNowCard();
-            } catch (e) { say('Error', String(e)); }
-          };
-        }
-        row.appendChild(b);
-        return row;
-      };
-      saved.forEach(f => list.appendChild(mkRow(f.text, f.source, true)));
-      webShown.forEach(f => list.appendChild(mkRow(f.text, f.source, false)));
-      if (!list.childNodes.length) {
-        const e = document.createElement('div');
-        e.style.cssText = 'font-size:12px;color:#888;margin-top:6px;';
-        e.textContent = 'No facts yet — try the button below.';
-        list.appendChild(e);
-      }
-      factsView.appendChild(list);
-      updateBadge(saved.length + webShown.length);
-
-      const more = document.createElement('button');
-      more.textContent = '🔄 Search the web for more facts';
-      more.style.cssText = 'margin-top:6px;border:1px solid #444;background:#2a2a2c;' +
-        'color:#ccc;border-radius:8px;padding:4px 10px;cursor:pointer;font-size:12px;';
-      more.onclick = async () => {
-        more.disabled = true; more.textContent = '🔄 Searching…';
-        const fresh = await ensureFacts(item, true);
-        if (npItem?.id === item.id && fresh.length) {
-          tickerFacts = fresh.map(f => ({ text: f.text }));
-          tickerI = 0; renderBtn();
-          updateBadge(fresh.length);
-        }
-        renderNowCard();
-      };
-      factsView.appendChild(more);
-    } finally { npRenderBusy = false; }
+    const more = document.createElement('button');
+    more.disabled = busy;
+    more.textContent = busy ? '🔄 Searching…'
+      : npFacts.length ? '🔄 Get more facts' : '🔄 Find facts';
+    more.style.cssText = 'margin-top:6px;border:1px solid #444;background:#2a2a2c;' +
+      'color:#ccc;border-radius:8px;padding:4px 10px;cursor:pointer;font-size:14px;';
+    more.onclick = () => findFacts(item, true);
+    factsView.appendChild(more);
   }
 
   // ---------- Alarm ----------
@@ -1714,97 +1868,56 @@ ${profileText}` : ''}`;
     } catch (e) { say('Error', 'Alarm fired but playback failed: ' + e); }
   }
 
-  // ---------- Draggable button + panel positioning ----------
-  const POS_KEY = 'jf_chat_btn_pos';
-  const PANEL_W = 360, PANEL_H = 480;
+  // ---------- Header placement + panel positioning ----------
+  const PANEL_W = 430, PANEL_H = 560;
+  let panelAnchor = chatBtn;
 
-  function clampBtn(x, y) {
-    const w = btn.offsetWidth || 52, h = btn.offsetHeight || 52;
-    return {
-      x: Math.max(4, Math.min(x, window.innerWidth - w - 4)),
-      y: Math.max(4, Math.min(y, window.innerHeight - h - 4)),
-    };
+  // Jellyfin can rebuild its header, so this runs periodically.
+  function placeButtons() {
+    const right = [...document.querySelectorAll('.headerRight')]
+      .find(e => e.getClientRects().length);
+    if (right) {
+      if (!right.contains(hdr)) {
+        const sync = right.querySelector('.headerSyncButton');
+        if (sync) sync.before(hdr); else right.prepend(hdr);
+      }
+    } else if (hdr.parentNode !== document.body) document.body.append(hdr);
+    hdr.classList.toggle('jf-float', !right);
+    hdr.style.display = JF.token ? '' : 'none';
   }
-  function setBtnPos(x, y) {
-    const p = clampBtn(x, y);
-    btn.style.left = p.x + 'px';
-    btn.style.top = p.y + 'px';
-    btn.style.right = 'auto';
-    btn.style.bottom = 'auto';
-  }
+
   function positionPanel() {
-    const rect = btn.getBoundingClientRect();
+    const r = panelAnchor.getBoundingClientRect();
     const pw = Math.min(PANEL_W, window.innerWidth - 16);
     const ph = Math.min(PANEL_H, window.innerHeight - 16);
-    let left = rect.right - pw;
-    let top = rect.top - ph - 8;
-    if (top < 8) top = rect.bottom + 8;
-    left = Math.max(8, Math.min(left, window.innerWidth - pw - 8));
-    top = Math.max(8, Math.min(top, window.innerHeight - ph - 8));
-    panel.style.width = pw + 'px';
-    panel.style.height = ph + 'px';
-    panel.style.left = left + 'px';
-    panel.style.top = top + 'px';
-    panel.style.right = 'auto';
-    panel.style.bottom = 'auto';
+    const right = r.width ? r.right : window.innerWidth - 8;
+    const left = Math.max(8, Math.min(right - pw, window.innerWidth - pw - 8));
+    const top = Math.max(8, Math.min(r.bottom + 8, window.innerHeight - ph - 8));
+    Object.assign(panel.style, { width: pw + 'px', height: ph + 'px',
+      left: left + 'px', top: top + 'px', right: 'auto', bottom: 'auto' });
   }
 
-  try {
-    const saved = JSON.parse(localStorage.getItem(POS_KEY) || 'null');
-    if (saved && typeof saved.x === 'number' && typeof saved.y === 'number') {
-      setBtnPos(saved.x, saved.y);
+  function togglePanel(tab, anchor) {
+    if (!API_KEY) tab = 'chat';          // the key prompt lives there
+    if (panelOpen() && activeTab === tab) {
+      panel.style.display = 'none';
+      renderBubble();
+      return;
     }
-  } catch {}
-
-  let drag = null, suppressClick = false;
-  btn.addEventListener('pointerdown', e => {
-    if (e.pointerType === 'mouse' && e.button !== 0) return;
-    const r = btn.getBoundingClientRect();
-    drag = { sx: e.clientX, sy: e.clientY,
-             ox: e.clientX - r.left, oy: e.clientY - r.top, moved: false };
-    btn.setPointerCapture(e.pointerId);
-    btn.style.cursor = 'grabbing';
-    e.preventDefault();
-  });
-  btn.addEventListener('pointermove', e => {
-    if (!drag) return;
-    const dx = e.clientX - drag.sx, dy = e.clientY - drag.sy;
-    if (!drag.moved && Math.hypot(dx, dy) < 5) return;
-    drag.moved = true;
-    setBtnPos(e.clientX - drag.ox, e.clientY - drag.oy);
-    if (panelOpen()) positionPanel();
-  });
-  function endDrag() {
-    if (!drag) return;
-    const moved = drag.moved;
-    drag = null;
-    btn.style.cursor = 'grab';
-    if (moved) {
-      suppressClick = true;
-      const r = btn.getBoundingClientRect();
-      localStorage.setItem(POS_KEY, JSON.stringify({ x: r.left, y: r.top }));
-      if (panelOpen()) positionPanel();
-    }
+    panelAnchor = anchor;
+    panel.style.display = 'flex';
+    switchTab(tab);
+    positionPanel();
+    if (!API_KEY) return;
+    refreshDeviceList();
+    pollNowPlaying().then(() => {
+      if (factsOpen() && npItem && !npFacts.length) findFacts(npItem);
+    });
   }
-  btn.addEventListener('pointerup', endDrag);
-  btn.addEventListener('pointercancel', endDrag);
-
-  btn.onclick = () => {
-    if (suppressClick) { suppressClick = false; return; }
-    const open = !panelOpen();
-    panel.style.display = open ? 'flex' : 'none';
-    if (open) {
-      // 💡 pill → Facts tab; 🎵 or ⏰ face → Chat tab
-      switchTab(btn.dataset.face === 'facts' ? 'facts' : 'chat');
-      refreshDeviceList();
-      pollNowPlaying();
-    }
-  };
 
   window.addEventListener('resize', () => {
-    const r = btn.getBoundingClientRect();
-    setBtnPos(r.left, r.top);
     if (panelOpen()) positionPanel();
+    renderBubble();
   });
 
   input.onkeydown = async e => {
@@ -1815,8 +1928,10 @@ ${profileText}` : ''}`;
     status('');
   };
 
-  panel.append(tabRow, views, statusEl, controlRow, input);
-  document.body.append(panel, btn);
+  panel.append(views, statusEl, controlRow, input);
+  document.body.append(panel, bubble);
+  placeButtons();
+  setInterval(placeButtons, 1500);
   switchTab('chat');
 
   if (API_KEY) {
@@ -1830,7 +1945,8 @@ ${profileText}` : ''}`;
     setInterval(pollNowPlaying, 15000);
     pollNowPlaying();
     setInterval(() => {
-      if (npItem && tickerFacts.length > 1) { tickerI++; renderBtn(); }
+      if (npFacts.length > 1) tickerI++;
+      renderBubble();
     }, 8000);
     // Background: build/refresh the library profile if missing or stale.
     (async () => {
