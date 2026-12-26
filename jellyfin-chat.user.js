@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jellyfin Chat
 // @namespace    local
-// @version      1.20
+// @version      1.21
 // @match        *://*/web/*
 // @match        *://*/*/web/*
 // @match        *://*/*/web/index.html*
@@ -50,7 +50,8 @@ tracks are all available. When the user says "play X", prefer a movie or series
 match if the name looks like one, otherwise music.`;
     return `${scope}
 - You have a hard budget of ${MAX_TOOL_CALLS} tool calls per user message. Spend them wisely.
-- Library search is literal-substring based. NEVER brute-force spelling variants
+- Library search matches item titles AND artist names (same engine as the
+  Jellyfin web UI search). NEVER brute-force spelling variants
   (dream/dreams/dreaming/dreamin...). One search per concept is enough.
 - Prefer calling search_media WITHOUT the "type" field: one call then covers
   everything at once.
@@ -87,9 +88,11 @@ match if the name looks like one, otherwise music.`;
 - For genre COMBINATIONS ("bollywood instrumentals", "90s rock ballads")
   call shuffle_tracks with genres:[...] — genres are INTERSECTED, the track
   must have all of them.
-- search_media only matches words in item titles. For "play all / everything
-  of X" prefer shuffle_tracks by genre (default limit 30) or expand albums via
-  get_album_tracks — never build a playlist from a title search.
+- search_media matches titles and artist names; artist results include their
+  albums ("albums") and a few most-played tracks ("sample_tracks") — use
+  those IDs directly. For "play all / everything of X" prefer shuffle_tracks
+  by genre (default limit 30) or the artist's albums — never build a
+  playlist from a title search.
 - For "my favorites" use list_favorites.
 - If the user says they added music or asks to rescan, call refresh_library_profile.
 - WRITE actions (add_to_playlist, remove_from_playlist, create_playlist,
@@ -639,7 +642,7 @@ ${profileText}` : ''}`;
   const tools = [
     { type: 'function', function: {
       name: 'search_media',
-      description: 'Search the library by name. Omit "type" to search everything at once. Results are deduped and capped.',
+      description: 'Search the library by title OR artist name (same search the Jellyfin web UI uses, so artist names match). Omit "type" to search everything at once. MusicArtist results include "albums" and "sample_tracks" you can pass straight to play. Results are deduped and capped.',
       parameters: { type: 'object',
         properties: { query: { type: 'string' },
                       type: { type: 'string',
@@ -764,24 +767,79 @@ ${profileText}` : ''}`;
       case 'search_media': {
         const t = { movie: 'Movie', series: 'Series', episode: 'Episode',
                     artist: 'MusicArtist', album: 'MusicAlbum', track: 'Audio' };
-        const musicOnly = 'MusicAlbum,MusicArtist,Audio';
-        const allTypes = 'Movie,Series,MusicAlbum,MusicArtist,Audio';
-        const types = t[args.type] ||
-          (getMode() === 'music' ? musicOnly : allTypes);
-        const d = await JF.api(`/Items?searchTerm=${encodeURIComponent(args.query)}` +
-          `&IncludeItemTypes=${types}` +
-          `&Recursive=true&Limit=40&EnableFuzzyMatching=true` +
-          `&Fields=Artists,ProductionYear,Genres`);
-        const seen = new Set();
-        return (d.Items || []).map(i => ({ id: i.Id, name: i.Name, type: i.Type,
+        const pack = i => ({ id: i.Id, name: i.Name, type: i.Type,
           artist: (i.Artists || []).slice(0, 2).join(', ').slice(0, 60),
-          year: i.ProductionYear }))
-          .filter(x => {
-            const k = (x.name + '|' + x.artist).toLowerCase();
-            if (seen.has(k)) return false;
-            seen.add(k); return true;
-          })
-          .slice(0, 25);
+          year: i.ProductionYear || null });
+
+        // Pass 1: /Search/Hints — the same search the Jellyfin web UI uses.
+        // Unlike /Items?searchTerm (titles only) it also matches ARTIST
+        // names, on the artist itself and on albums and tracks.
+        let hints = [];
+        try {
+          const uid = myUserId();
+          const h = await JF.api('/Search/Hints?SearchTerm=' +
+            encodeURIComponent(args.query) + '&Limit=60' +
+            (uid ? `&UserId=${uid}` : ''));
+          hints = (h.SearchHints || []).map(x => ({
+            id: String(x.ItemId || x.Id || ''),
+            name: x.Name || '',
+            type: x.Type || '',
+            artist: (x.Artists || []).slice(0, 2).join(', ').slice(0, 60),
+            year: x.ProductionYear || null }));
+        } catch {}
+
+        // Attach each matched artist's albums + most-played tracks so
+        // "albums by X" / "play X" is answered in a single call.
+        const artistHits = hints.filter(x => x.type === 'MusicArtist').slice(0, 3);
+        await Promise.all(artistHits.map(async a => {
+          try {
+            const [al, tr] = await Promise.all([
+              JF.api(`/Items?AlbumArtistIds=${a.id}&IncludeItemTypes=MusicAlbum` +
+                `&Recursive=true&SortBy=ProductionYear&Limit=15` +
+                `&Fields=Artists,ProductionYear`),
+              JF.api(`/Items?AlbumArtistIds=${a.id}&IncludeItemTypes=Audio` +
+                `&Recursive=true&SortBy=PlayCount&SortOrder=Descending&Limit=10` +
+                `&Fields=Artists,Album,ProductionYear`),
+            ]);
+            a.albums = (al.Items || []).map(pack);
+            a.sample_tracks = (tr.Items || []).map(pack);
+          } catch {}
+        }));
+
+        const allowed = new Set(args.type && t[args.type] ? [t[args.type]]
+          : getMode() === 'music'
+            ? ['MusicAlbum', 'MusicArtist', 'Audio']
+            : ['Movie', 'Series', 'MusicAlbum', 'MusicArtist', 'Audio']);
+
+        let results = hints.filter(x => x.type && allowed.has(x.type));
+
+        // Pass 2 (fallback): old title-based /Items search, for servers
+        // where /Search/Hints is unavailable or empty.
+        if (!results.length) {
+          const types = t[args.type] ||
+            (getMode() === 'music' ? 'MusicAlbum,MusicArtist,Audio'
+              : 'Movie,Series,MusicAlbum,MusicArtist,Audio');
+          const d = await JF.api(`/Items?searchTerm=${encodeURIComponent(args.query)}` +
+            `&IncludeItemTypes=${types}` +
+            `&Recursive=true&Limit=40&EnableFuzzyMatching=true` +
+            `&Fields=Artists,ProductionYear,Genres`);
+          results = (d.Items || []).map(pack);
+        }
+
+        // "albums by X" / "songs by X": no album/track TITLES matched but
+        // the artist did — return that artist's albums or tracks instead.
+        if (args.type && !results.length && artistHits.length) {
+          if (args.type === 'album') results = artistHits.flatMap(a => a.albums || []);
+          else if (args.type === 'track')
+            results = artistHits.flatMap(a => a.sample_tracks || []);
+        }
+
+        const seen = new Set();
+        return results.filter(x => {
+          const k = (x.type + '|' + x.name + '|' + x.artist).toLowerCase();
+          if (seen.has(k)) return false;
+          seen.add(k); return true;
+        }).slice(0, 25);
       }
       case 'shuffle_tracks': {
         const limit = Math.min(args.limit ?? 30, 100);
@@ -1149,7 +1207,7 @@ ${profileText}` : ''}`;
           say('↩ result', JSON.stringify(out).slice(0, 300), true);
         }
         history.push({ role: 'tool', tool_call_id: tc.id,
-                       content: JSON.stringify(out).slice(0, 2500) });
+                       content: JSON.stringify(out).slice(0, 8000) });
       }
       if (budget <= 0) {
         history.push({ role: 'user',
