@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jellyfin Chat (loader)
 // @namespace    local
-// @version      1.17.3
+// @version      1.17.4
 // @description  Loads Jellyfin Chat from GitHub
 // @match        *://*/web/*
 // @match        *://*/*/web/*
