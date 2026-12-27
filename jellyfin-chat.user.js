@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jellyfin Chat
 // @namespace    local
-// @version      1.21
+// @version      1.23
 // @match        *://*/web/*
 // @match        *://*/*/web/*
 // @match        *://*/*/web/index.html*
@@ -34,6 +34,13 @@
   const HIDE_SYNCPLAY = true;        // our icons take SyncPlay's place
   // trailing "(source: …)" suffix; greedy so URLs containing ")" survive
   const SRC_RE = /\s*\(source:\s*(.+)\)\s*$/i;
+
+  // Comments live in their own delimited section of the item's Overview.
+  const COMMENT_MARK = '💬 Saved comments (Jellyfin Chat):';
+  const COMMENT_END  = '💬 End of comments';
+  const MAX_COMMENTS = 30;        // per item; oldest dropped first
+  const COMMENTS_LOCAL_KEY = 'jf_item_comments_v1';   // fallback when the
+                                  // item can't be written (non-admin)
 
   const getMode = () => localStorage.getItem(MODE_KEY) || 'music';
 
@@ -77,6 +84,12 @@ match if the name looks like one, otherwise music.`;
   from model knowledge. Report that source when asked.
   save_fact is only for a fact the user dictates or explicitly asks to keep. It
   is a WRITE: call it once, respect "cancelled": true.
+- Comments: get_facts also returns the user's saved comments, each with a
+  date-time "at" and an optional playback position "pos" (m:ss). save_comment
+  stores a short note with the current timestamp on the item (item_id defaults
+  to the currently playing item; pos_seconds pins it to a point in playback).
+  It is a WRITE: call it once, respect "cancelled": true. Only save a comment
+  when the user explicitly asks to note or remember something.
 - For mood/vibe requests (relaxing, workout, focus, sad, party, romantic, sleepy):
   1. Use the Library knowledge below: pick 1-2 genres that fit the mood AND
      exist in the library. Use EXACT genre names from the list.
@@ -96,10 +109,10 @@ match if the name looks like one, otherwise music.`;
 - For "my favorites" use list_favorites.
 - If the user says they added music or asks to rescan, call refresh_library_profile.
 - WRITE actions (add_to_playlist, remove_from_playlist, create_playlist,
-  edit_genres, save_fact) never happen silently: the tool shows the user a
-  Confirm/Cancel prompt and waits. Call the tool once. If the result contains
-  "cancelled": true, tell the user it was cancelled and do NOT retry or work
-  around it.
+  edit_genres, save_fact, save_comment) never happen silently: the tool shows
+  the user a Confirm/Cancel prompt and waits. Call the tool once. If the result
+  contains "cancelled": true, tell the user it was cancelled and do NOT retry
+  or work around it.
 - Playlist flow: find tracks first (search_media / shuffle_tracks), then
   list_playlists to get the exact playlist_id, then add_to_playlist with
   TRACK IDs. If the playlist doesn't exist, offer create_playlist.
@@ -361,6 +374,24 @@ ${profileText}` : ''}`;
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   const factKey = t => String(t).toLowerCase().replace(/\s+/g, ' ').trim();
 
+  // "YYYY-MM-DD HH:MM" in this browser's local timezone (EST on your machine)
+  function fmtStamp(d = new Date()) {
+    const p = n => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ` +
+           `${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
+  function fmtPos(sec) {
+    sec = Math.max(0, Math.round(sec));
+    const p = n => String(n).padStart(2, '0');
+    const h = Math.floor(sec / 3600), m = Math.floor(sec / 60) % 60;
+    return (h ? h + ':' + p(m) : m) + ':' + p(sec % 60);
+  }
+  function parsePos(str) {                    // "1:02:03" / "2:14" / "134"
+    const parts = String(str).split(':').map(Number);
+    if (!parts.length || parts.some(isNaN)) return null;
+    return parts.reduce((a, b) => a * 60 + b, 0);
+  }
+
   function cleanSource(src) {
     let s = String(src || '').replace(/\s+/g, ' ').trim();
     const md = s.match(/\]\((https?:\/\/.+)\)$/i);     // [title](url)
@@ -421,6 +452,45 @@ ${profileText}` : ''}`;
     return parts.join('\n\n');
   }
 
+  const COMMENT_LINE = /^•\s+\[([^\]]*)\](?:\s+@([\d:]+))?\s+(.*)$/;
+
+  function parseComments(overview) {
+    const ov = String(overview || '').replace(/\r\n/g, '\n');
+    const idx = ov.indexOf(COMMENT_MARK);
+    if (idx < 0) return { before: ov, after: '', comments: [] };
+    const before = ov.slice(0, idx).trimEnd();
+    let body = ov.slice(idx + COMMENT_MARK.length), tail = '';
+    const end = body.indexOf(COMMENT_END);
+    if (end >= 0) {
+      tail = body.slice(end + COMMENT_END.length).trim();
+      body = body.slice(0, end);
+    }
+    const comments = [], other = [];
+    for (const raw of body.split('\n')) {
+      const m = raw.trim().match(COMMENT_LINE);
+      if (m) comments.push({ at: m[1], pos: m[2] ? parsePos(m[2]) : null,
+                             text: m[3].trim() });
+      else if (raw.trim()) other.push(raw);
+    }
+    const after = [other.join('\n').trim(), tail].filter(Boolean).join('\n\n');
+    return { before, after, comments };
+  }
+
+  function composeComments({ before, after, comments }) {
+    const parts = [];
+    if (before) parts.push(before);
+    if (comments.length) {
+      parts.push([
+        COMMENT_MARK,
+        ...comments.map(c =>
+          `• [${c.at}]${c.pos != null ? ` @${fmtPos(c.pos)}` : ''} ${c.text}`),
+        COMMENT_END,
+      ].join('\n'));
+    }
+    if (after) parts.push(after);
+    return parts.join('\n\n');
+  }
+
   function mergeFacts(old, found) {
     const out = [...old];
     const seen = new Set(out.map(f => factKey(f.text)));
@@ -451,25 +521,29 @@ ${profileText}` : ''}`;
   // Always re-reads the item just before writing, so changes made by another
   // computer are merged. Writes from this tab run one at a time.
   let writeChain = Promise.resolve();
-  function updateFacts(itemId, mutate) {
+  function updateOverview(itemId, parse, compose, mutate) {
     const p = writeChain.then(async () => {
       // Without a user id we only get a partial item; posting it loses data.
       if (!myUserId()) throw new Error('not signed in');
       const it = await fetchItemWithOverview(itemId);
       if (!it) throw new Error('item not found');
-      const sec = parseFacts(it.Overview);
+      const sec = parse(it.Overview);
       mutate(sec);
-      const next = composeOverview(sec);
+      const next = compose(sec);
       if (next !== (it.Overview || '')) {
         it.Overview = next;
         await JF.api(`/Items/${itemId}`,
           { method: 'POST', body: JSON.stringify(it) });
       }
-      return sec.facts;
+      return sec;
     });
     writeChain = p.catch(() => {});
     return p;
   }
+  const updateFacts = (itemId, mutate) =>
+    updateOverview(itemId, parseFacts, composeOverview, mutate).then(s => s.facts);
+  const updateComments = (itemId, mutate) =>
+    updateOverview(itemId, parseComments, composeComments, mutate).then(s => s.comments);
 
   function parseFactsJson(text) {
     try {
@@ -705,7 +779,7 @@ ${profileText}` : ''}`;
       parameters: { type: 'object', properties: {} } } },
     { type: 'function', function: {
       name: 'get_facts',
-      description: 'Facts about a track, album, movie or episode by item_id (defaults to the currently playing item). Stored facts are free; the web is searched only when there are none or with refresh:true. New facts are saved to the item automatically. Each has a "source" (URL, publication name or "LLM") and "approved" (starred by the user).',
+      description: 'Facts about a track, album, movie or episode by item_id (defaults to the currently playing item). Stored facts are free; the web is searched only when there are none or with refresh:true. New facts are saved to the item automatically. Each has a "source" (URL, publication name or "LLM") and "approved" (starred by the user). Also returns the user\'s saved comments for the item.',
       parameters: { type: 'object',
         properties: { item_id: { type: 'string' },
                       refresh: { type: 'boolean',
@@ -719,6 +793,15 @@ ${profileText}` : ''}`;
                       source_url: { type: 'string',
                         description: 'source URL (or publication name) from get_facts, if any' } },
         required: ['item_id','text'] } } },
+    { type: 'function', function: {
+      name: 'save_comment',
+      description: 'Save a short personal comment/note about a track, album, movie or episode. Stored with the current date-time (and an optional playback position) in the item\'s Overview, visible in Jellyfin and in the Comments panel. WRITE — requires user confirmation. item_id defaults to the currently playing item.',
+      parameters: { type: 'object',
+        properties: { item_id: { type: 'string' },
+                      text: { type: 'string' },
+                      pos_seconds: { type: 'number',
+                        description: 'pin the comment to this playback position' } },
+        required: ['text'] } } },
     { type: 'function', function: {
       name: 'set_alarm',
       description: 'Set a music alarm. time: "HH:MM" 24-hour wall clock (script picks the next occurrence — tomorrow if already passed today). minutes_from_now: for naps/timers. cancel:true clears any existing alarm.',
@@ -997,8 +1080,16 @@ ${profileText}` : ''}`;
         const res = await ensureFacts(item, !!args.refresh);
         if (npItem?.id === item.id) npFactsFresh = res.fresh;
         setFacts(item.id, res.facts);
-        return { item: item.name, facts: res.facts.slice(-10).map(f => ({
-          text: f.text, source: f.source || 'LLM', approved: !!f.approved })) };
+        let comments = npComments;
+        if (npItem?.id !== item.id)
+          comments = parseComments(
+            (await fetchItemWithOverview(item.id))?.Overview).comments;
+        return { item: item.name,
+                 facts: res.facts.slice(-10).map(f => ({
+                   text: f.text, source: f.source || 'LLM', approved: !!f.approved })),
+                 comments: comments.slice(-10).map(c => ({
+                   text: c.text, at: c.at,
+                   pos: c.pos != null ? fmtPos(c.pos) : null })) };
       }
       case 'save_fact': {
         let text = String(args.text || '').trim();
@@ -1022,6 +1113,27 @@ ${profileText}` : ''}`;
         setFacts(args.item_id, facts);
         return { ok: true, item: it.Name, total_saved: facts.length,
                  source_saved: showSrc || null };
+      }
+      case 'save_comment': {
+        const text = String(args.text || '').replace(/\s+/g, ' ').trim();
+        if (!text) return { error: 'text required' };
+        let itemId = args.item_id, name;
+        if (itemId) {
+          const it = await fetchItemWithOverview(itemId);
+          if (!it) return { error: 'item not found' };
+          name = it.Name;
+        } else {
+          if (!npItem) return { error: 'nothing playing — pass item_id' };
+          itemId = npItem.id; name = npItem.name;
+        }
+        const pos = args.pos_seconds != null
+          ? Math.max(0, Math.round(args.pos_seconds)) : null;
+        const ok = await confirmWrite(`Save comment to "${name}"`,
+          [text, ...(pos != null ? [`At position: ${fmtPos(pos)}`] : [])]);
+        if (!ok) return { cancelled: true };
+        const comments = await addComment(itemId, text, pos);
+        if (!comments) return { error: 'comment could not be saved' };
+        return { ok: true, item: name, total_comments: comments.length };
       }
       case 'set_alarm': {
         if (args.cancel) {
@@ -1452,6 +1564,13 @@ ${profileText}` : ''}`;
     background:#1c1c1e;color:#eee;border-radius:12px;display:none;
     flex-direction:column;box-shadow:0 4px 24px rgba(0,0,0,.6);overflow:hidden`;
 
+  // FIX: Jellyfin binds global keyboard shortcuts on the document (space =
+  // pause, N = next track, arrows = seek, …). Keystrokes typed into the chat
+  // input or the comment input used to bubble up and trigger them. Stop all
+  // keyboard events at the panel boundary so they never reach Jellyfin.
+  ['keydown', 'keyup', 'keypress'].forEach(ev =>
+    panel.addEventListener(ev, e => e.stopPropagation()));
+
   // --- Views (one visible at a time; the header icons switch them) ---
   const views = document.createElement('div');
   views.style.cssText = 'flex:1;min-height:0;display:flex;';
@@ -1666,6 +1785,9 @@ ${profileText}` : ''}`;
   let npFacts = [];             // [{ text, source, approved }]
   let npFactsFresh = false;     // true = last batch came fresh from the web;
                                 // false = served from cache (item/browser)
+  let npComments = [];          // [{ at, pos, text }] for the current item
+  let commentDraft = '';        // text being typed (survives panel re-renders)
+  let pendingPos = null;        // playback position pinned to the next comment
   let tickerI = 0, bubbleOff = false;
   const factsOpen = () => panelOpen() && activeTab === 'facts';
   const autoFacts = () => localStorage.getItem(FACTS_AUTO_KEY) === '1';
@@ -1679,12 +1801,106 @@ ${profileText}` : ''}`;
     npFacts = facts;
     refreshFactsUI();
   }
+  function setComments(itemId, comments) {
+    if (npItem?.id !== itemId) return;   // skipped; already saved on the item
+    npComments = comments;
+    refreshFactsUI();
+  }
   async function findFacts(item, force = false) {
     const job = ensureFacts(item, force);
     refreshFactsUI();                    // show the searching state
     const { facts, fresh } = await job;
     if (npItem?.id === item.id) npFactsFresh = fresh;
     setFacts(item.id, facts);
+  }
+
+  // One fetch, both sections.
+  async function readSections(itemId) {
+    const ov = (await fetchItemWithOverview(itemId))?.Overview || '';
+    return { facts: parseFacts(ov).facts, comments: parseComments(ov).comments };
+  }
+
+  const readLocalComments = () => {
+    try { return JSON.parse(localStorage.getItem(COMMENTS_LOCAL_KEY) || '{}'); }
+    catch { return {}; }
+  };
+
+  // Playback position (seconds) of whatever is playing right now.
+  async function capturePosition() {
+    if (lastPlayMode === 'fallback' && fb.queue.length)
+      return Math.floor(fb.media.currentTime);
+    try {
+      const all = await JF.api('/Sessions');
+      const uid = myUserId();
+      const s = all.find(x => (!uid || x.UserId === uid) &&
+        x.NowPlayingItem && x.PlayState?.PositionTicks != null);
+      if (s) return Math.floor(s.PlayState.PositionTicks / 1e7);  // 100ns ticks
+    } catch {}
+    return null;
+  }
+
+  async function seekTo(sec) {
+    if (lastPlayMode === 'fallback' && fb.queue.length) {
+      fb.media.currentTime = sec;
+      return;
+    }
+    try {
+      const { s } = await pickSession();
+      if (!s) return;
+      await JF.api(
+        `/Sessions/${s.Id}/Playing/Seek?SeekPositionTicks=${Math.round(sec * 1e7)}`,
+        { method: 'POST' });
+    } catch (e) { say('⚠ seek failed', String(e), true); }
+  }
+
+  async function addComment(itemId, text, pos) {
+    text = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!text) return null;
+    const entry = { at: fmtStamp(),
+                    pos: pos == null ? null : Math.max(0, Math.round(pos)),
+                    text };
+    const stranded = readLocalComments()[itemId] || [];
+    try {
+      const comments = await updateComments(itemId, sec => {
+        for (const e of [...stranded, entry]) sec.comments.push(e);
+        while (sec.comments.length > MAX_COMMENTS) sec.comments.shift();
+      });
+      if (stranded.length) {                    // migrated onto the item
+        const store = readLocalComments();
+        delete store[itemId];
+        try { localStorage.setItem(COMMENTS_LOCAL_KEY, JSON.stringify(store)); } catch {}
+      }
+      setComments(itemId, comments);
+      return comments;
+    } catch (e) {
+      const store = readLocalComments();
+      store[itemId] = [...stranded, entry];
+      try { localStorage.setItem(COMMENTS_LOCAL_KEY, JSON.stringify(store)); } catch {}
+      say('⚠ comment kept in this browser only',
+        'Could not write to Jellyfin (admin account needed?): ' + e, true);
+      if (npItem?.id === itemId) {
+        npComments = [...npComments, entry];
+        refreshFactsUI();
+      }
+      return store[itemId];
+    }
+  }
+
+  async function deleteComment(itemId, at, text) {
+    const gone = c => !(c.at === at && c.text === text);
+    const store = readLocalComments();
+    if (store[itemId]) {
+      store[itemId] = store[itemId].filter(gone);
+      if (!store[itemId].length) delete store[itemId];
+      try { localStorage.setItem(COMMENTS_LOCAL_KEY, JSON.stringify(store)); } catch {}
+    }
+    try {
+      await updateComments(itemId, sec => { sec.comments = sec.comments.filter(gone); });
+    } catch (e) { say('⚠ could not update Jellyfin', String(e), true); }
+    if (npItem?.id === itemId) {
+      npComments = npComments.filter(gone);
+      refreshFactsUI();
+    }
   }
 
   async function pollNowPlaying() {
@@ -1717,14 +1933,20 @@ ${profileText}` : ''}`;
   }
 
   async function onNowPlayingChange() {
-    npFacts = []; tickerI = 0; bubbleOff = false;
+    npFacts = []; npComments = []; tickerI = 0; bubbleOff = false;
+    commentDraft = ''; pendingPos = null;
     refreshFactsUI();
     if (!npItem) return;
     const item = npItem;
     let facts = [];
-    try { facts = (await readFacts(item.id)).facts; } catch {}
+    try {
+      const s = await readSections(item.id);
+      facts = s.facts;
+      npComments = [...s.comments, ...(readLocalComments()[item.id] || [])];
+    } catch {}
     if (npItem?.id !== item.id) return;
     if (facts.length) { npFactsFresh = false; setFacts(item.id, facts); }
+    else refreshFactsUI();
     // Older browser-only results get moved onto the item for free.
     const stranded = readFactsStore()[item.id]?.facts?.length;
     if (stranded || (!facts.length && autoFacts())) await findFacts(item);
@@ -1765,10 +1987,11 @@ ${profileText}` : ''}`;
     factsBtn.classList.toggle('jf-busy', busy);
     factsCount.style.display = npFacts.length ? '' : 'none';
     factsCount.textContent = npFacts.length || '';
-    factsBtn.title = busy ? 'Finding facts…'
+    factsBtn.title = (busy ? 'Finding facts…'
       : npFacts.length
         ? `${npFacts.length} fact(s) · ${npFactsFresh ? 'fresh from the web' : 'from cache'}`
-        : npItem ? 'Get facts' : 'Facts (nothing playing)';
+        : npItem ? 'Get facts' : 'Facts (nothing playing)')
+      + (npComments.length ? ` · ${npComments.length} comment(s)` : '');
     renderBubble();
   }
 
@@ -1819,6 +2042,9 @@ ${profileText}` : ''}`;
   }
 
   function renderNowCard() {
+    const focused = document.activeElement;
+    const keepCommentFocus = !!focused && factsView.contains(focused) &&
+      focused.dataset.jfComment;
     factsView.textContent = '';
     const note = text => {
       const e = document.createElement('div');
@@ -1899,6 +2125,108 @@ ${profileText}` : ''}`;
       'color:#ccc;border-radius:8px;padding:4px 10px;cursor:pointer;font-size:14px;';
     more.onclick = () => findFacts(item, true);
     factsView.appendChild(more);
+
+    // --- Comments (💬) ---
+    const cTitle = document.createElement('div');
+    cTitle.style.cssText = 'margin:16px 0 4px;font-weight:700;font-size:16px;' +
+      'color:#00a4dc;';
+    cTitle.textContent = '💬 Comments';
+    factsView.appendChild(cTitle);
+
+    npComments.forEach(c => {
+      const row = document.createElement('div');
+      row.style.cssText = 'display:flex;gap:8px;align-items:flex-start;margin:8px 0;';
+      const col = document.createElement('div');
+      col.style.cssText = 'flex:1;min-width:0;';
+      const meta = document.createElement('div');
+      meta.style.cssText = 'font-size:13px;color:#999;';
+      meta.appendChild(document.createTextNode('🗓 ' + c.at));
+      if (c.pos != null) {
+        const jump = document.createElement('a');
+        jump.className = 'jf-src';
+        jump.href = '#';
+        jump.style.marginLeft = '8px';
+        jump.textContent = '⏱ ' + fmtPos(c.pos);
+        jump.title = 'Jump to this point';
+        jump.onclick = e => { e.preventDefault(); seekTo(c.pos); };
+        meta.appendChild(jump);
+      }
+      const tx = document.createElement('div');
+      tx.style.cssText = 'font-size:17px;line-height:1.35;overflow-wrap:anywhere;';
+      tx.textContent = c.text;
+      col.append(meta, tx);
+      row.append(col, mkBtn('✕', 'Delete this comment', '#c88',
+        () => deleteComment(item.id, c.at, c.text)));
+      factsView.appendChild(row);
+    });
+    if (!npComments.length) {
+      const none = document.createElement('div');
+      none.style.cssText = 'font-size:14px;color:#888;padding:4px 0;';
+      none.textContent = 'No comments yet.';
+      factsView.appendChild(none);
+    }
+
+    // Add a comment. The playback position is captured automatically when
+    // you start typing; the ⏱ chip sets/clears it by hand.
+    const addRow = document.createElement('div');
+    addRow.style.cssText = 'display:flex;gap:6px;margin-top:8px;align-items:center;';
+    const posBtn = document.createElement('button');
+    posBtn.style.cssText = 'flex:none;border:1px solid #444;background:#2a2a2c;' +
+      'color:#ccc;border-radius:10px;padding:4px 8px;cursor:pointer;font-size:13px;';
+    const renderPosBtn = () => {
+      posBtn.textContent = pendingPos != null ? '⏱ ' + fmtPos(pendingPos) : '⏱ —';
+      posBtn.title = pendingPos != null
+        ? 'Pinned to this point — click to change, right-click to unpin'
+        : 'Not pinned — click to set a position manually';
+    };
+    posBtn.onclick = () => {
+      const v = prompt('Playback position for this comment ' +
+        '(m:ss, h:mm:ss or seconds; leave blank for none):',
+        pendingPos != null ? fmtPos(pendingPos) : '');
+      if (v === null) return;
+      pendingPos = v.trim() ? parsePos(v.trim()) : null;
+      if (v.trim() && pendingPos == null) status('⚠ could not read that position');
+      renderPosBtn();
+    };
+    posBtn.oncontextmenu = e => { e.preventDefault(); pendingPos = null; renderPosBtn(); };
+    renderPosBtn();
+
+    const cInp = document.createElement('input');
+    cInp.dataset.jfComment = '1';
+    cInp.placeholder = 'Add a comment…';
+    cInp.value = commentDraft;
+    cInp.style.cssText = 'flex:1;min-width:0;border:1px solid #444;border-radius:8px;' +
+      'padding:6px 8px;background:#2a2a2c;color:#eee;outline:none;font:inherit;' +
+      'font-size:16px;';
+    const capture = () => {
+      if (pendingPos != null) return;
+      capturePosition().then(p => {
+        if (p != null && pendingPos == null) { pendingPos = p; renderPosBtn(); }
+      });
+    };
+    cInp.onfocus = capture;
+    cInp.oninput = () => { commentDraft = cInp.value; capture(); };
+    cInp.onkeydown = async e => {
+      if (e.key !== 'Enter') return;
+      const t = cInp.value, pos = pendingPos;
+      pendingPos = null; commentDraft = ''; cInp.value = '';
+      renderPosBtn();
+      const res = await addComment(item.id, t, pos);
+      if (!res && t.trim()) { cInp.value = t; commentDraft = t; }  // keep on failure
+    };
+    const send = document.createElement('button');
+    send.textContent = '➤';
+    send.title = 'Save comment';
+    send.style.cssText = 'flex:none;border:1px solid #444;background:#2a2a2c;' +
+      'color:#00a4dc;border-radius:8px;padding:4px 10px;cursor:pointer;font-size:16px;';
+    send.onclick = () => cInp.onkeydown({ key: 'Enter' });
+    addRow.append(posBtn, cInp, send);
+    factsView.appendChild(addRow);
+
+    if (keepCommentFocus) {
+      cInp.focus();
+      try { cInp.setSelectionRange(cInp.value.length, cInp.value.length); } catch {}
+    }
   }
 
   // ---------- Alarm ----------
