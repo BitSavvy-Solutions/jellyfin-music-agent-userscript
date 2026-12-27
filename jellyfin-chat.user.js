@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Jellyfin Chat
 // @namespace    local
-// @version      1.23
+// @version      1.23.1
 // @match        *://*/web/*
 // @match        *://*/*/web/*
 // @match        *://*/*/web/index.html*
@@ -529,13 +529,20 @@ ${profileText}` : ''}`;
       if (!it) throw new Error('item not found');
       const sec = parse(it.Overview);
       mutate(sec);
-      const next = compose(sec);
-      if (next !== (it.Overview || '')) {
-        it.Overview = next;
-        await JF.api(`/Items/${itemId}`,
-          { method: 'POST', body: JSON.stringify(it) });
-      }
-      return sec;
+        const next = compose(sec);
+        if (next !== (it.Overview || '')) {
+            it.Overview = next;
+            // Jellyfin 10.11 can't deserialize TrickplayInfo on POST (500),
+            // and it's server-generated anyway — drop it and similar
+            // round-trip-only fields before writing back.
+            delete it.Trickplay;
+            delete it.ImageTags;      // safe: images aren't changed by this POST
+            delete it.BackdropImageTags;
+            delete it.MediaSources;   // large + not needed for a metadata write
+            delete it.Chapters;
+            await JF.api(`/Items/${itemId}`,
+                         { method: 'POST', body: JSON.stringify(it) });
+        }
     });
     writeChain = p.catch(() => {});
     return p;
